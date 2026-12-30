@@ -34,6 +34,7 @@
   {
    "dependencies": "",
    "hidden": 0,
+   "icon": "money-coins-1",
    "is_query_report": 0,
    "label": "Cheque",
    "link_count": 0,
@@ -45,6 +46,7 @@
   {
    "dependencies": "",
    "hidden": 0,
+   "icon": "setting-gear",
    "is_query_report": 0,
    "label": "Cheque Settings",
    "link_count": 0,
@@ -65,6 +67,7 @@
   {
    "dependencies": "",
    "hidden": 0,
+   "icon": "list-alt",
    "is_query_report": 1,
    "label": "Cheque Register",
    "link_count": 0,
@@ -76,6 +79,7 @@
   {
    "dependencies": "",
    "hidden": 0,
+   "icon": "dashboard-list",
    "is_query_report": 1,
    "label": "Cheque Maturity",
    "link_count": 0,
@@ -87,6 +91,7 @@
   {
    "dependencies": "",
    "hidden": 0,
+   "icon": "chart",
    "is_query_report": 1,
    "label": "Cheque Bounce Analysis",
    "link_count": 0,
@@ -96,7 +101,7 @@
    "type": "Link"
   }
  ],
- "modified": "2026-10-06 10:00:00.000000",
+ "modified": "2026-12-30 12:30:00.000000",
  "modified_by": "Administrator",
  "module": "PDC Management",
  "name": "Cheques",

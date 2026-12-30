@@ -104,50 +104,65 @@ def dimension_values(cheque) -> dict:
 	return values
 
 
-def cancel(journal_entry: str) -> None:
-	je = frappe.get_doc("Journal Entry", journal_entry)
-	if je.docstatus != 1:
+def cancel(voucher_type: str, voucher_no: str) -> None:
+	"""Cancel a Journal Entry or Payment Entry posted by a cheque."""
+	doc = frappe.get_doc(voucher_type, voucher_no)
+	if doc.docstatus != 1:
 		return
 	# The cheque's event history links to the entry; that link must not block undoing it.
-	je.ignore_linked_doctypes = ("Cheque", "Cheque Event")
-	je.flags.ignore_permissions = True
+	doc.ignore_linked_doctypes = ("Cheque", "Cheque Event")
+	doc.flags.ignore_permissions = True
 	with in_cheque_action():
-		je.cancel()
+		doc.cancel()
 
 
-def lines_of(journal_entry: str, accounts: set[str] | None = None) -> list[Line]:
-	"""Current rows of a posted entry as Lines, optionally only for some accounts.
+def lines_of(voucher_type: str, voucher_no: str, accounts: set[str] | None = None) -> list[Line]:
+	"""The ledger of a Journal Entry or Payment Entry as Lines, optionally for some accounts.
 
-	Read at reversal time, so allocations made later by Payment Reconciliation are honoured."""
+	Read from the General Ledger, so it works for either voucher type and honours allocations made
+	later by Payment Reconciliation. Amounts are in account currency, with the rate to company
+	currency recovered from the entry, so a reversal re-books the same values."""
 	rows = frappe.get_all(
-		"Journal Entry Account",
-		filters={"parent": journal_entry, "parenttype": "Journal Entry"},
+		"GL Entry",
+		filters={"voucher_type": voucher_type, "voucher_no": voucher_no, "is_cancelled": 0},
 		fields=[
 			"account",
+			"debit",
+			"credit",
 			"debit_in_account_currency",
 			"credit_in_account_currency",
-			"exchange_rate",
 			"party_type",
 			"party",
-			"reference_type",
-			"reference_name",
+			"against_voucher_type",
+			"against_voucher",
 		],
-		order_by="idx",
+		order_by="creation",
 	)
-	return [
-		Line(
-			account=row.account,
-			debit=flt(row.debit_in_account_currency),
-			credit=flt(row.credit_in_account_currency),
-			exchange_rate=flt(row.exchange_rate) or 1.0,
-			party_type=row.party_type,
-			party=row.party,
-			reference_type=row.reference_type,
-			reference_name=row.reference_name,
+	lines = []
+	for row in rows:
+		if accounts is not None and row.account not in accounts:
+			continue
+		debit, credit = flt(row.debit_in_account_currency), flt(row.credit_in_account_currency)
+		company_amount = flt(row.debit) or flt(row.credit)
+		account_amount = debit or credit
+		rate = flt(company_amount / account_amount) if account_amount else 1.0
+		# Keep only invoice references, so reversing a party line reopens the invoice.
+		reference_type = reference_name = None
+		if row.against_voucher_type in ("Sales Invoice", "Purchase Invoice"):
+			reference_type, reference_name = row.against_voucher_type, row.against_voucher
+		lines.append(
+			Line(
+				account=row.account,
+				debit=debit,
+				credit=credit,
+				exchange_rate=rate or 1.0,
+				party_type=row.party_type,
+				party=row.party,
+				reference_type=reference_type,
+				reference_name=reference_name,
+			)
 		)
-		for row in rows
-		if accounts is None or row.account in accounts
-	]
+	return lines
 
 
 class in_cheque_action:

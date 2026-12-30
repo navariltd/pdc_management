@@ -26,6 +26,7 @@
   "cheque_no",
   "cheque_date",
   "bank_name",
+  "drawer_name",
   "bank_branch",
   "column_break_cheque",
   "amount",
@@ -59,6 +60,7 @@
   "post_on_clearance",
   "holding_account",
   "journal_entry",
+  "payment_entry",
   "history_section",
   "events",
   "more_section",
@@ -119,11 +121,12 @@
    "in_standard_filter": 1,
    "label": "Status",
    "no_copy": 1,
-   "options": "Draft\nIn Hand\nIssued\nDeposited\nCleared\nBounced\nReturned\nReplaced\nCancelled",
+   "options": "Draft\nIn Hand\nOn Hold\nIssued\nDeposited\nCleared\nBounced\nReturned\nReplaced\nCancelled",
    "read_only": 1,
    "search_index": 1
   },
   {
+   "allow_on_submit": 1,
    "description": "The cheque date is after the posting date.",
    "fieldname": "is_post_dated",
    "fieldtype": "Check",
@@ -198,11 +201,12 @@
    "search_index": 1
   },
   {
-   "description": "Date written on the cheque. It cannot be cleared before this date.",
+   "allow_on_submit": 1,
+   "description": "Date written on the cheque. It cannot be cleared before this date. Use Defer to move it.",
    "fieldname": "cheque_date",
    "fieldtype": "Date",
    "in_list_view": 1,
-   "label": "Cheque Date",
+   "label": "Maturity Date",
    "reqd": 1,
    "search_index": 1
   },
@@ -211,6 +215,12 @@
    "fieldname": "bank_name",
    "fieldtype": "Data",
    "label": "Drawee Bank"
+  },
+  {
+   "description": "Name on the cheque: who signed and pays it. Often the party, but can differ for a third-party cheque.",
+   "fieldname": "drawer_name",
+   "fieldtype": "Data",
+   "label": "Drawer Name"
   },
   {
    "fieldname": "bank_branch",
@@ -448,6 +458,16 @@
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
+   "description": "Received cheques settle the party through a Payment Entry.",
+   "fieldname": "payment_entry",
+   "fieldtype": "Link",
+   "label": "Receipt Payment Entry",
+   "no_copy": 1,
+   "options": "Payment Entry",
+   "read_only": 1
+  },
+  {
    "depends_on": "eval:doc.docstatus>0",
    "fieldname": "history_section",
    "fieldtype": "Section Break",
@@ -485,8 +505,19 @@
   }
  ],
  "is_submittable": 1,
- "links": [],
- "modified": "2026-10-06 10:00:00.000000",
+ "links": [
+  {
+   "group": "Accounting",
+   "link_doctype": "Payment Entry",
+   "link_fieldname": "cheque"
+  },
+  {
+   "group": "Accounting",
+   "link_doctype": "Journal Entry",
+   "link_fieldname": "cheque"
+  }
+ ],
+ "modified": "2026-12-31 03:10:00.000000",
  "modified_by": "Administrator",
  "module": "PDC Management",
  "name": "Cheque",

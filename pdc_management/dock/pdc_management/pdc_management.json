@@ -1,0 +1,23 @@
+{
+ "app": "pdc_management",
+ "creation": "2026-12-30 23:43:01.956413",
+ "docstatus": 0,
+ "doctype": "Dock",
+ "idx": 0,
+ "items": [
+  {
+   "added": 0,
+   "hidden": 0,
+   "icon": "banknote",
+   "link_to": "Cheques",
+   "link_type": "Workspace",
+   "title": "Cheques"
+  }
+ ],
+ "modified": "2026-12-30 23:43:01.956413",
+ "modified_by": "Administrator",
+ "name": "pdc_management",
+ "owner": "Administrator",
+ "standard": 1,
+ "user": ""
+}

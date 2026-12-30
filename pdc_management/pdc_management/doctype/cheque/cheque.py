@@ -17,9 +17,14 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import add_months, flt, get_link_to_form, getdate, nowdate
 
-from pdc_management import accounting
+from pdc_management import accounting, payments
 from pdc_management.accounting import Line
-from pdc_management.utils import get_company_accounts, get_settings
+from pdc_management.utils import (
+	POST_ON_CLEARANCE,
+	get_company_accounts,
+	get_receipt_posting_method,
+	get_settings,
+)
 
 # Whitelisted arguments: dates arrive as strings over the API and as dates from Python.
 DateArg = str | datetime.date | None
@@ -29,13 +34,17 @@ INVOICE_OF_PARTY = {"Customer": "Sales Invoice", "Supplier": "Purchase Invoice"}
 PARTY_FIELD = {"Sales Invoice": "customer", "Purchase Invoice": "supplier"}
 PARTY_ACCOUNT_FIELD = {"Sales Invoice": "debit_to", "Purchase Invoice": "credit_to"}
 
-# Statuses a cheque can be in for each action, by cheque type.
+# Statuses a cheque can be in for each action, by cheque type. Hold and defer are for received
+# cheques waiting in hand; a held cheque allows no other action until it is resumed.
 ACTION_STATUSES = {
 	"deposit": {"Received": ("In Hand",)},
 	"clear": {"Received": ("In Hand", "Deposited"), "Issued": ("Issued",)},
 	"bounce": {"Received": ("Deposited", "Cleared"), "Issued": ("Issued", "Cleared")},
 	"return": {"Received": ("In Hand",), "Issued": ("Issued",)},
 	"replace": {"Received": ("Bounced", "Returned"), "Issued": ("Bounced", "Returned")},
+	"hold": {"Received": ("In Hand",)},
+	"unhold": {"Received": ("On Hold",)},
+	"defer": {"Received": ("In Hand",)},
 }
 OPEN_STATUS = {"Received": "In Hand", "Issued": "Issued"}
 
@@ -43,7 +52,7 @@ OPEN_STATUS = {"Received": "In Hand", "Issued": "Issued"}
 class Cheque(Document):
 	def validate(self):
 		self.post_on_clearance = int(
-			self.cheque_type == "Received" and not get_settings().post_received_cheques_on_submit
+			self.cheque_type == "Received" and get_receipt_posting_method(self.company) == POST_ON_CLEARANCE
 		)
 		self.set_missing_values()
 		self.validate_dates()
@@ -60,7 +69,9 @@ class Cheque(Document):
 
 	def on_submit(self):
 		self.journal_entry = None
+		self.payment_entry = None
 		if not self.post_on_clearance:
+			# Settle the party through Cheques in Hand (received) or Cheques Issued (issued).
 			self.journal_entry = accounting.post(
 				self,
 				self.posting_date,
@@ -68,8 +79,11 @@ class Cheque(Document):
 				self.remark(_("{0} cheque").format(_(self.cheque_type))),
 			)
 		self.status = OPEN_STATUS[self.cheque_type]
-		self.append_event(self.cheque_type, self.posting_date, self.journal_entry)
+		self.append_event(
+			self.cheque_type, self.posting_date, self.journal_entry, payment_entry=self.payment_entry
+		)
 		self.db_set("journal_entry", self.journal_entry, update_modified=False)
+		self.db_set("payment_entry", self.payment_entry, update_modified=False)
 		self.db_set("status", self.status, update_modified=False)
 		self.save_events()
 		if self.replacement_of:
@@ -85,11 +99,36 @@ class Cheque(Document):
 			)
 
 	def on_cancel(self):
-		if self.journal_entry:
-			accounting.cancel(self.journal_entry)
+		voucher_type, voucher_no = self.settlement_voucher()
+		if voucher_no:
+			accounting.cancel(voucher_type, voucher_no)
 		self.db_set("status", "Cancelled", update_modified=False)
 		if self.replacement_of:
 			self.restore_original()
+
+	def settlement_voucher(self) -> tuple[str, str | None]:
+		"""The entry that settled the party at receipt: a Payment Entry for a received cheque, a
+		Journal Entry for an issued one. The name is empty when the cheque posts on clearance."""
+		if self.payment_entry:
+			return ("Payment Entry", self.payment_entry)
+		return ("Journal Entry", self.journal_entry)
+
+	def voucher_of(self, event_row) -> tuple[str, str | None]:
+		"""The ledger entry recorded against an event row: a Payment Entry or a Journal Entry."""
+		if event_row.payment_entry:
+			return ("Payment Entry", event_row.payment_entry)
+		return ("Journal Entry", event_row.journal_entry)
+
+	def reversed_lines(self, voucher: tuple[str, str | None], accounts: set[str] | None = None) -> list[Line]:
+		"""The ledger of a voucher, reversed, ready to post on the reversing event's own date.
+
+		A foreign-currency settlement also books an exchange gain/loss in ERPNext's own entry; that
+		entry is not reversed here, so a bounced foreign cheque can leave a small exchange difference
+		for period-end revaluation, as the receipt itself already does."""
+		voucher_type, voucher_no = voucher
+		if not voucher_no:
+			return []
+		return [line.reversed() for line in accounting.lines_of(voucher_type, voucher_no, accounts)]
 
 	# ---------------------------------------------------------------- validation
 
@@ -362,7 +401,8 @@ class Cheque(Document):
 		)
 
 	def holding_base(self) -> float:
-		line = accounting.lines_of(self.journal_entry, {self.holding_account})[0]
+		voucher_type, voucher_no = self.settlement_voucher()
+		line = accounting.lines_of(voucher_type, voucher_no, {self.holding_account})[0]
 		return line.debit or line.credit
 
 	def bank_line(self, bank_account, base, exchange_rate, into_bank: bool) -> Line:
@@ -435,15 +475,23 @@ class Cheque(Document):
 
 		received = self.cheque_type == "Received"
 		if self.post_on_clearance:
-			party_lines = self.receipt_party_lines(revalidate=True)
-			base = self.party_lines_base(party_lines)
-			lines = [self.bank_line(bank_account, base, exchange_rate, into_bank=True), *party_lines]
-		else:
-			base = self.holding_base()
-			lines = [
-				self.bank_line(bank_account, base, exchange_rate, into_bank=received),
-				Line(self.holding_account, debit=0 if received else base, credit=base if received else 0),
-			]
+			# Money in straight to the bank: settle the party through a Payment Entry. Re-check the
+			# invoice allocations under a row lock first, so two cheques cannot over-allocate one.
+			self.set_references(for_update=True)
+			payment_entry = payments.post_receipt(
+				self, clearance_date, bank_account, clearance_date=clearance_date, exchange_rate=exchange_rate
+			)
+			self.clearance_date = clearance_date
+			if not self.deposit_bank_account:
+				self.deposit_bank_account = bank_account
+			self.finish("Cleared", clearance_date, bank_account=bank_account, payment_entry=payment_entry)
+			return
+
+		base = self.holding_base()
+		lines = [
+			self.bank_line(bank_account, base, exchange_rate, into_bank=received),
+			Line(self.holding_account, debit=0 if received else base, credit=base if received else 0),
+		]
 		entry = accounting.post(
 			self, clearance_date, lines, self.remark(_("Cleared")), clearance_date=clearance_date
 		)
@@ -490,24 +538,14 @@ class Cheque(Document):
 		if self.post_on_clearance:
 			if self.status != "Cleared":
 				return []
-			clearance = self.last_event("Cleared").journal_entry
-			return [line.reversed() for line in accounting.lines_of(clearance)]
+			return self.reversed_lines(self.voucher_of(self.last_event("Cleared")))
 
-		party_lines = [
-			line.reversed()
-			for line in accounting.lines_of(self.journal_entry)
-			if line.account != self.holding_account
-		]
+		receipt = self.settlement_voucher()
+		party_lines = [line for line in self.reversed_lines(receipt) if line.account != self.holding_account]
 		if self.status == "Cleared":
-			clearance = self.last_event("Cleared").journal_entry
-			return [
-				*party_lines,
-				*(line.reversed() for line in accounting.lines_of(clearance, {bank_account})),
-			]
-		return [
-			*party_lines,
-			*(line.reversed() for line in accounting.lines_of(self.journal_entry, {self.holding_account})),
-		]
+			clearance = self.voucher_of(self.last_event("Cleared"))
+			return [*party_lines, *self.reversed_lines(clearance, {bank_account})]
+		return [*party_lines, *self.reversed_lines(receipt, {self.holding_account})]
 
 	@frappe.whitelist()
 	def return_cheque(self, return_date: DateArg = None, remarks: str | None = None):
@@ -517,10 +555,51 @@ class Cheque(Document):
 		self.validate_action_date(return_date, _("Return date"))
 		entry = None
 		if not self.post_on_clearance:
-			lines = [line.reversed() for line in accounting.lines_of(self.journal_entry)]
+			lines = self.reversed_lines(self.settlement_voucher())
 			entry = accounting.post(self, return_date, lines, self.remark(_("Returned")))
 		self.return_date = return_date
 		self.finish("Returned", return_date, entry, remarks=remarks)
+
+	@frappe.whitelist()
+	def hold(self, remarks: str | None = None):
+		"""Put a received cheque in hand on hold, so no other action runs until it is resumed."""
+		self.begin("hold")
+		self.finish("On Hold", self.hold_event_date(), remarks=remarks)
+
+	@frappe.whitelist()
+	def unhold(self, remarks: str | None = None):
+		"""Resume a held cheque: it is back in hand and can be deposited, cleared or returned."""
+		self.begin("unhold")
+		self.append_event("Resumed", self.hold_event_date(), remarks=remarks)
+		self.status = "In Hand"
+		self.save_after_action()
+
+	@frappe.whitelist()
+	def defer(self, new_cheque_date: DateArg = None, remarks: str | None = None):
+		"""Move a received cheque's maturity date (the party asked to present it another day)."""
+		self.begin("defer")
+		if not new_cheque_date:
+			frappe.throw(_("Select the new maturity date."))
+		new_date = getdate(new_cheque_date)
+		old_date = getdate(self.cheque_date)
+		if new_date == old_date:
+			frappe.throw(_("The new maturity date is the same as the current one."))
+		if new_date < getdate(self.posting_date):
+			frappe.throw(_("The maturity date cannot be before the posting date."))
+		self.validate_action_date(new_date, _("Maturity date"))
+		note = _("Maturity date moved from {0} to {1}").format(
+			frappe.format(old_date, {"fieldtype": "Date"}),
+			frappe.format(new_date, {"fieldtype": "Date"}),
+		)
+		self.cheque_date = new_date
+		self.is_post_dated = int(new_date > getdate(self.posting_date))
+		self.append_event("Deferred", new_date, remarks="\n".join(filter(None, (note, remarks))))
+		self.save_after_action()
+
+	def hold_event_date(self):
+		"""Today, but never before the last recorded step, so the event history stays in order."""
+		last = max(getdate(event.event_date) for event in self.events)
+		return max(getdate(nowdate()), last)
 
 	@frappe.whitelist()
 	def undo_last_step(self):
@@ -536,8 +615,13 @@ class Cheque(Document):
 			frappe.throw(
 				_("Cancel the replacement cheque {0} to undo the replacement.").format(self.replaced_by)
 			)
-		if last.journal_entry:
-			accounting.cancel(last.journal_entry)
+		if last.event in ("On Hold", "Resumed", "Deferred"):
+			frappe.throw(
+				_("A hold, resume or defer step is not undone here. Use Unhold to resume a held cheque.")
+			)
+		voucher_type, voucher_no = self.voucher_of(last)
+		if voucher_no:
+			accounting.cancel(voucher_type, voucher_no)
 
 		clear_fields = {
 			"Deposited": ("deposit_date", "deposit_bank_account"),
@@ -633,13 +717,16 @@ class Cheque(Document):
 			return self.last_event("Cleared").bank_account
 		return self.deposit_bank_account if self.cheque_type == "Received" else self.bank_account
 
-	def append_event(self, event, date, journal_entry=None, bank_account=None, remarks=None):
+	def append_event(
+		self, event, date, journal_entry=None, bank_account=None, remarks=None, payment_entry=None
+	):
 		self.append(
 			"events",
 			{
 				"event": event,
 				"event_date": date,
 				"journal_entry": journal_entry,
+				"payment_entry": payment_entry,
 				"bank_account": bank_account,
 				"remarks": remarks,
 				"user": frappe.session.user,
@@ -652,8 +739,8 @@ class Cheque(Document):
 			if row.is_new():
 				row.db_insert()
 
-	def finish(self, status, date, journal_entry=None, bank_account=None, remarks=None):
-		self.append_event(status, date, journal_entry, bank_account, remarks)
+	def finish(self, status, date, journal_entry=None, bank_account=None, remarks=None, payment_entry=None):
+		self.append_event(status, date, journal_entry, bank_account, remarks, payment_entry=payment_entry)
 		self.status = status
 		self.save_after_action()
 
@@ -692,13 +779,24 @@ class Cheque(Document):
 		original.save_after_action()
 
 
-EVENT_STATUS = {"Received": "In Hand", "Issued": "Issued"}
+# Status to restore to when an event is removed by undo. Received/Resumed/Deferred leave the
+# cheque in hand; other events restore to a status of the same name.
+EVENT_STATUS = {
+	"Received": "In Hand",
+	"Issued": "Issued",
+	"Resumed": "In Hand",
+	"Deferred": "In Hand",
+	"On Hold": "On Hold",
+}
 ACTION_LABELS = {
 	"deposit": "deposited",
 	"clear": "cleared",
 	"bounce": "marked as bounced",
 	"return": "returned",
 	"replace": "replaced",
+	"hold": "put on hold",
+	"unhold": "resumed",
+	"defer": "deferred",
 }
 
 
@@ -738,6 +836,7 @@ def get_outstanding_invoices(company: str, party_type: str, party: str, cheque_t
 @frappe.whitelist()
 def make_cheque_from_invoice(source_name: str, args: str | dict | None = None):
 	"""A draft cheque settling what is still open on the invoice. `args.source_doctype` names the invoice type."""
+	frappe.has_permission("Cheque", "create", throw=True)
 	source_doctype = frappe.parse_json(args or {}).get("source_doctype")
 	if source_doctype not in PARTY_FIELD:
 		frappe.throw(_("Cheques can be created only from Sales or Purchase Invoices."))
@@ -793,7 +892,7 @@ def make_replacement(source_name: str):
 
 	cheque = frappe.new_doc("Cheque")
 	for fieldname in (
-		"cheque_type", "company", "party_type", "party", "bank_name", "bank_branch",
+		"cheque_type", "company", "party_type", "party", "bank_name", "bank_branch", "drawer_name",
 		"mode_of_payment", "bank_account", "amount", "exchange_rate", "cheque_no",
 	):  # fmt: skip
 		cheque.set(fieldname, original.get(fieldname))

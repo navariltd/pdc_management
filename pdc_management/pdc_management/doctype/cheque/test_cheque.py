@@ -3,9 +3,9 @@
 
 import frappe
 from frappe.tests.utils import FrappeTestCase
-from frappe.utils import add_days, add_months, flt
+from frappe.utils import add_days, add_months, flt, getdate, nowdate
 
-from pdc_management.install import set_received_cheque_posting_default
+from pdc_management.install import migrate_receipt_posting_method
 from pdc_management.pdc_management.doctype.cheque.cheque import (
 	get_outstanding_invoices,
 	make_cheque_from_invoice,
@@ -50,6 +50,25 @@ BANK_2 = account("_Test Cheque Bank 2")
 USD_BANK = account("_Test Cheque USD Bank")
 
 
+def receipt_of(cheque) -> tuple[str, str]:
+	"""The entry that settled the party at receipt: a Payment Entry for a received cheque, a
+	Journal Entry for an issued one."""
+	return (
+		("Payment Entry", cheque.payment_entry)
+		if cheque.payment_entry
+		else ("Journal Entry", cheque.journal_entry)
+	)
+
+
+def voucher_of(row) -> tuple[str, str]:
+	"""The (doctype, name) of the entry recorded against an event row."""
+	return ("Payment Entry", row.payment_entry) if row.payment_entry else ("Journal Entry", row.journal_entry)
+
+
+def voucher_name(row) -> str | None:
+	return row.payment_entry or row.journal_entry
+
+
 class ChequeTestCase(FrappeTestCase):
 	@classmethod
 	def setUpClass(cls):
@@ -71,6 +90,28 @@ class ChequeTestCase(FrappeTestCase):
 			net[row.account] = flt(net.get(row.account, 0) + row.debit - row.credit, 2)
 		return net
 
+	def all_gl(self, *vouchers: str) -> dict[str, float]:
+		"""Net debit per account across several vouchers, dropping accounts that net to zero."""
+		net: dict[str, float] = {}
+		for voucher in vouchers:
+			for account_name, amount in self.gl(voucher).items():
+				net[account_name] = flt(net.get(account_name, 0) + amount, 2)
+		return {account_name: amount for account_name, amount in net.items() if amount}
+
+	def exchange_journals(self, cheque) -> list[str]:
+		"""The exchange gain/loss Journal Entries ERPNext books against the cheque's Payment Entry."""
+		pe = cheque.payment_entry or next(
+			(row.payment_entry for row in reversed(cheque.events) if row.payment_entry), None
+		)
+		if not pe:
+			return []
+		return frappe.get_all(
+			"Journal Entry Account",
+			filters={"reference_type": "Payment Entry", "reference_name": pe, "parenttype": "Journal Entry"},
+			pluck="parent",
+			distinct=True,
+		)
+
 
 class TestReceivedCheque(ChequeTestCase):
 	def test_receipt_settles_invoice_into_cheques_in_hand(self):
@@ -82,7 +123,8 @@ class TestReceivedCheque(ChequeTestCase):
 		self.assertEqual(outstanding(invoice), 0)
 		self.assertEqual(balance(IN_HAND) - before, 1000)
 		self.assertEqual(cheque.events[0].event, "Received")
-		self.assertEqual(frappe.db.get_value("Journal Entry", cheque.journal_entry, "cheque"), cheque.name)
+		self.assertEqual(receipt_of(cheque)[0], "Journal Entry")
+		self.assertEqual(frappe.db.get_value(*receipt_of(cheque), "cheque"), cheque.name)
 
 	def test_deposit_then_clear_moves_amount_to_bank(self):
 		invoice = make_invoice(rate=700)
@@ -150,12 +192,15 @@ class TestReceivedCheque(ChequeTestCase):
 
 		self.assertEqual(cheque.unallocated_amount, 400)
 		self.assertEqual(party_balance("Customer", CUSTOMER) - before, -1000)
-		advance = frappe.get_all(
-			"Journal Entry Account",
-			filters={"parent": cheque.journal_entry, "is_advance": "Yes"},
-			pluck="credit_in_account_currency",
+		# The remainder is carried on the receipt Journal Entry as an advance against the party.
+		self.assertEqual(
+			frappe.db.get_value(
+				"Journal Entry Account",
+				{"parent": cheque.journal_entry, "is_advance": "Yes"},
+				"credit_in_account_currency",
+			),
+			400,
 		)
-		self.assertEqual(advance, [400])
 
 	def test_unallocated_amount_blocked_when_disabled(self):
 		configure_settings(allow_on_account=0)
@@ -182,10 +227,13 @@ class TestReceivedCheque(ChequeTestCase):
 
 class TestReceivedChequePostingOnClearance(ChequeTestCase):
 	def setUp(self):
-		configure_settings(post_received_cheques_on_submit=0)
+		configure_settings(receipt_posting_method="Payment Entry on Clearance")
 
 	def journal_entries(self, cheque) -> list[str]:
-		return frappe.get_all("Journal Entry", filters={"cheque": cheque.name}, pluck="name")
+		"""Every ledger entry a cheque posted, Journal Entry or Payment Entry."""
+		return frappe.get_all(
+			"Journal Entry", filters={"cheque": cheque.name}, pluck="name"
+		) + frappe.get_all("Payment Entry", filters={"cheque": cheque.name}, pluck="name")
 
 	def test_submit_and_deposit_leave_invoice_open_until_clearance(self):
 		invoice = make_invoice(rate=700)
@@ -204,32 +252,33 @@ class TestReceivedChequePostingOnClearance(ChequeTestCase):
 		self.assertEqual(self.journal_entries(cheque), [])
 
 		cheque.clear(add_days(base_date(), 1))
-		entry = cheque.events[-1].journal_entry
+		event = cheque.events[-1]
+		entry = voucher_name(event)
 		self.assertEqual(cheque.status, "Cleared")
 		self.assertEqual(outstanding(invoice), 0)
 		self.assertEqual(self.journal_entries(cheque), [entry])
 		self.assertEqual(self.gl(entry), {BANK: 700, account("Debtors"): -700})
 		self.assertEqual(
-			frappe.db.get_value("Journal Entry", entry, ["posting_date", "clearance_date"]),
+			frappe.db.get_value(*voucher_of(event), ["posting_date", "clearance_date"]),
 			(add_days(base_date(), 1), add_days(base_date(), 1)),
 		)
 
 		cheque.undo_last_step()
 		self.assertEqual(cheque.status, "Deposited")
 		self.assertEqual(outstanding(invoice), 700)
-		self.assertEqual(frappe.db.get_value("Journal Entry", entry, "docstatus"), 2)
+		self.assertEqual(frappe.db.get_value(*voucher_of(event), "docstatus"), 2)
 
 	def test_changing_the_setting_keeps_the_mode_of_submitted_cheques(self):
 		deferred_invoice = make_invoice(rate=100)
 		deferred = make_cheque(amount=100, invoices=[(deferred_invoice, 100)])
-		configure_settings(post_received_cheques_on_submit=1)
+		configure_settings(receipt_posting_method="Journal Entry on Submission")
 		immediate = make_cheque(amount=200)
 
 		deferred.reload().clear(base_date(), BANK)
 		self.assertEqual(outstanding(deferred_invoice), 0)
 		self.assertEqual(len(self.journal_entries(deferred)), 1)
 
-		configure_settings(post_received_cheques_on_submit=0)
+		configure_settings(receipt_posting_method="Payment Entry on Clearance")
 		immediate.reload().clear(base_date(), BANK)
 		self.assertEqual(len(self.journal_entries(immediate)), 2)
 		self.assertEqual(self.gl(immediate.events[-1].journal_entry), {BANK: 200, IN_HAND: -200})
@@ -245,23 +294,17 @@ class TestReceivedChequePostingOnClearance(ChequeTestCase):
 		cheque.clear(base_date(), BANK)
 
 		self.assertEqual(outstanding(invoice), 0)
-		entry = cheque.events[-1].journal_entry
+		entry = voucher_name(cheque.events[-1])
 		self.assertEqual(self.gl(entry), {BANK: 150, account("Debtors"): -150})
-		self.assertEqual(
-			frappe.get_all(
-				"Journal Entry Account",
-				filters={"parent": entry, "is_advance": "Yes"},
-				pluck="credit_in_account_currency",
-			),
-			[50],
-		)
+		# The 50 not allocated to the invoice is carried on the Payment Entry as an advance.
+		self.assertEqual(frappe.db.get_value("Payment Entry", entry, "unallocated_amount"), 50)
 
 	def test_clearance_rechecks_all_allocations_and_leaves_cheque_pending_if_invalid(self):
 		first, second = make_invoice(rate=100), make_invoice(rate=100)
 		cheque = make_cheque(amount=200, invoices=[(first, 100), (second, 100)])
 		cheque.deposit(base_date(), BANK)
 
-		configure_settings(post_received_cheques_on_submit=1)
+		configure_settings(receipt_posting_method="Journal Entry on Submission")
 		make_cheque(amount=50, invoices=[(second, 50)])
 
 		with self.assertRaisesRegex(frappe.ValidationError, "more than the outstanding"):
@@ -287,18 +330,27 @@ class TestReceivedChequePostingOnClearance(ChequeTestCase):
 		self.assertEqual(self.gl(entry), {CHARGES: 25, BANK: -25})
 		self.assertEqual(outstanding(invoice), 150)
 
-	def test_bounce_after_clearance_reverses_the_payment_and_exchange_difference(self):
+	def test_foreign_cheque_clears_through_a_payment_entry_and_bounce_reopens_it(self):
 		invoice = make_invoice(rate=100, party=USD_CUSTOMER, currency="USD", conversion_rate=80)
 		cheque = make_cheque(amount=100, party=USD_CUSTOMER, exchange_rate=80, invoices=[(invoice, 100)])
 		cheque.clear(base_date(), USD_BANK, exchange_rate=83)
-		entry = cheque.events[-1].journal_entry
 		gain_loss = frappe.get_cached_value("Company", COMPANY, "exchange_gain_loss_account")
-		clearance_gl = {USD_BANK: 8300, account("_Test Debtors USD"): -8000, gain_loss: -300}
-		self.assertEqual(self.gl(entry), clearance_gl)
+
+		# The money-in is a Payment Entry; ERPNext books the settlement gain in its own entry. Across
+		# the two, the bank holds 8300, the invoice clears at its 8000 and the gain is 300.
+		clearance = [voucher_name(cheque.events[-1]), *self.exchange_journals(cheque)]
+		self.assertEqual(
+			self.all_gl(*clearance),
+			{USD_BANK: 8300, account("_Test Debtors USD"): -8000, gain_loss: -300},
+		)
 		self.assertEqual(outstanding(invoice), 0)
 
+		# The bounce takes the money back out of the bank and reopens the invoice on its own date.
 		cheque.bounce(add_days(base_date(), 1), "Other")
-		self.assertEqual(self.gl(cheque.events[-1].journal_entry), {a: -v for a, v in clearance_gl.items()})
+		self.assertEqual(
+			self.gl(voucher_name(cheque.events[-1])),
+			{USD_BANK: -8300, account("_Test Debtors USD"): 8300},
+		)
 		self.assertEqual(outstanding(invoice), 100)
 
 	def test_return_and_cancel_post_nothing_before_clearance(self):
@@ -321,15 +373,30 @@ class TestReceivedChequePostingOnClearance(ChequeTestCase):
 		self.assertEqual(outstanding(invoice), 0)
 		self.assertEqual(self.gl(cheque.journal_entry), {account("Creditors"): 300, ISSUED: -300})
 
-	def test_upgrade_defaults_to_posting_on_submit_and_preserves_explicit_choice(self):
-		doctype = "Cheque Settings"
-		fieldname = "post_received_cheques_on_submit"
-		set_received_cheque_posting_default()
-		self.assertEqual(frappe.get_single(doctype).get(fieldname), 0)
+	def test_upgrade_sets_each_company_posting_method_from_the_old_flag(self):
+		row = next(r for r in frappe.get_single("Cheque Settings").company_accounts if r.company == COMPANY)
 
-		frappe.db.delete("Singles", {"doctype": doctype, "field": fieldname})
-		set_received_cheque_posting_default()
-		self.assertEqual(frappe.get_single(doctype).get(fieldname), 1)
+		def migrate_with_old_flag(flag):
+			frappe.db.set_value(
+				"Cheque Company Account", row.name, "receipt_posting_method", "", update_modified=False
+			)
+			if flag is None:
+				frappe.db.delete(
+					"Singles", {"doctype": "Cheque Settings", "field": "post_received_cheques_on_submit"}
+				)
+			else:
+				frappe.db.set_single_value(
+					"Cheque Settings", "post_received_cheques_on_submit", flag, update_modified=False
+				)
+			frappe.clear_document_cache("Cheque Settings", "Cheque Settings")
+			migrate_receipt_posting_method()
+			return frappe.db.get_value("Cheque Company Account", row.name, "receipt_posting_method")
+
+		# A site that had turned posting-on-submit off moves to settling on clearance.
+		self.assertEqual(migrate_with_old_flag("0"), "Payment Entry on Clearance")
+		# Everything else (flag on, or never set) keeps the original post-on-submission behaviour.
+		self.assertEqual(migrate_with_old_flag("1"), "Journal Entry on Submission")
+		self.assertEqual(migrate_with_old_flag(None), "Journal Entry on Submission")
 
 
 class TestChequeRules(ChequeTestCase):
@@ -394,7 +461,7 @@ class TestCancelAndUndo(ChequeTestCase):
 		cheque.cancel()
 
 		self.assertEqual(cheque.status, "Cancelled")
-		self.assertEqual(frappe.db.get_value("Journal Entry", cheque.journal_entry, "docstatus"), 2)
+		self.assertEqual(frappe.db.get_value(*receipt_of(cheque), "docstatus"), 2)
 		self.assertEqual(outstanding(invoice), 250)
 
 	def test_cancel_blocked_after_deposit(self):
@@ -430,7 +497,7 @@ class TestCancelAndUndo(ChequeTestCase):
 
 	def test_cheque_entry_cannot_be_cancelled_directly(self):
 		cheque = make_cheque(amount=100)
-		entry = frappe.get_doc("Journal Entry", cheque.journal_entry)
+		entry = frappe.get_doc(*receipt_of(cheque))
 		with self.assertRaisesRegex(frappe.ValidationError, "belongs to cheque"):
 			entry.cancel()
 
@@ -553,7 +620,95 @@ class TestHelpers(ChequeTestCase):
 		cheque = make_cheque(amount=100)
 		frappe.set_user("Guest")
 		try:
-			with self.assertRaises(frappe.PermissionError):
-				cheque.deposit(base_date(), BANK)
+			# Each lifecycle action needs submit permission, and undo needs cancel permission.
+			for action in (
+				lambda: cheque.deposit(base_date(), BANK),
+				lambda: cheque.hold(),
+				lambda: cheque.defer(add_days(base_date(), 5)),
+				lambda: cheque.undo_last_step(),
+			):
+				with self.assertRaises(frappe.PermissionError):
+					action()
 		finally:
 			frappe.set_user("Administrator")
+
+	def test_making_a_cheque_from_an_invoice_needs_create_permission(self):
+		invoice = make_invoice("Purchase Invoice", rate=450)
+		frappe.set_user("Guest")
+		try:
+			with self.assertRaises(frappe.PermissionError):
+				make_cheque_from_invoice(invoice.name, {"source_doctype": "Purchase Invoice"})
+		finally:
+			frappe.set_user("Administrator")
+
+
+class TestHoldDeferAndDrawer(ChequeTestCase):
+	def test_hold_freezes_the_cheque_until_it_is_resumed(self):
+		# Hold and resume happen "today", so date the cheque near today to deposit it after resuming.
+		cheque = make_cheque(amount=100, cheque_date=getdate(nowdate()))
+		cheque.hold(remarks="Party asked us to wait")
+
+		self.assertEqual(cheque.status, "On Hold")
+		self.assertEqual(cheque.events[-1].event, "On Hold")
+		# No other action runs while on hold.
+		for action in (
+			lambda: cheque.deposit(base_date(), BANK),
+			lambda: cheque.clear(base_date(), BANK),
+			lambda: cheque.return_cheque(base_date()),
+			lambda: cheque.defer(add_days(base_date(), 5)),
+		):
+			with self.assertRaisesRegex(frappe.ValidationError, "On Hold|cannot be"):
+				action()
+
+		cheque.unhold()
+		self.assertEqual(cheque.status, "In Hand")
+		self.assertEqual(cheque.events[-1].event, "Resumed")
+		# Back to normal: it can now be deposited (on or after the day it was resumed).
+		cheque.deposit(cheque.events[-1].event_date, BANK)
+		self.assertEqual(cheque.status, "Deposited")
+
+	def test_only_a_received_cheque_in_hand_can_be_held(self):
+		issued = make_cheque("Issued", amount=100, bank_account=BANK)
+		with self.assertRaisesRegex(frappe.ValidationError, "cannot be"):
+			issued.hold()
+
+		received = make_cheque(amount=100)
+		received.deposit(base_date(), BANK)
+		with self.assertRaisesRegex(frappe.ValidationError, "cannot be"):
+			received.hold()
+
+	def test_defer_moves_the_maturity_date(self):
+		cheque = make_cheque(amount=100)
+		self.assertEqual(cheque.is_post_dated, 0)
+		new_date = add_days(base_date(), 30)
+
+		cheque.defer(new_date, remarks="Customer request")
+		self.assertEqual(getdate(cheque.cheque_date), getdate(new_date))
+		self.assertEqual(cheque.is_post_dated, 1)
+		self.assertEqual(cheque.events[-1].event, "Deferred")
+		self.assertEqual(cheque.status, "In Hand")
+		# The date is persisted, not just set in memory.
+		self.assertEqual(
+			getdate(frappe.db.get_value("Cheque", cheque.name, "cheque_date")), getdate(new_date)
+		)
+
+	def test_defer_rejects_a_bad_date(self):
+		cheque = make_cheque(amount=100)
+		with self.assertRaisesRegex(frappe.ValidationError, "same"):
+			cheque.defer(cheque.cheque_date)
+		with self.assertRaisesRegex(frappe.ValidationError, "before the posting date"):
+			cheque.defer(add_days(base_date(), -5))
+
+	def test_hold_and_defer_steps_are_not_undone_by_undo_last_step(self):
+		cheque = make_cheque(amount=100)
+		cheque.defer(add_days(base_date(), 10))
+		with self.assertRaisesRegex(frappe.ValidationError, "not undone here|Unhold"):
+			cheque.undo_last_step()
+
+	def test_drawer_name_is_saved_and_copied_to_a_replacement(self):
+		cheque = make_cheque(amount=100, drawer_name="Jane Drawer")
+		self.assertEqual(frappe.db.get_value("Cheque", cheque.name, "drawer_name"), "Jane Drawer")
+
+		cheque.return_cheque(base_date())
+		replacement = make_replacement(cheque.name)
+		self.assertEqual(replacement.drawer_name, "Jane Drawer")

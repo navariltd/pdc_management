@@ -2,46 +2,43 @@
 # License: MIT. See LICENSE
 
 import frappe
-from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
-CUSTOM_FIELDS = {
-	"Journal Entry": [
-		{
-			"fieldname": "cheque",
-			"fieldtype": "Link",
-			"label": "Cheque",
-			"options": "Cheque",
-			"insert_after": "cheque_date",
-			"read_only": 1,
-			"no_copy": 1,
-			"search_index": 1,
-			"print_hide": 1,
-			"description": "Posted by this cheque. Use the cheque's actions to change it.",
-		}
-	],
-}
+# Doctypes the app adds a read-only `cheque` link to. The fields are shipped as exported
+# customizations under pdc_management/custom/ and synced automatically on install and migrate;
+# they are named here only so they can be removed again on uninstall.
+CHEQUE_LINK_DOCTYPES = ("Journal Entry", "Payment Entry")
 
 
 def after_install():
-	create_custom_fields(CUSTOM_FIELDS, ignore_validate=True)
 	add_accounting_dimensions()
-	set_received_cheque_posting_default()
 	setup_companies()
+	migrate_receipt_posting_method()
 
 
 def after_migrate():
-	create_custom_fields(CUSTOM_FIELDS, ignore_validate=True)
 	add_accounting_dimensions()
-	set_received_cheque_posting_default()
+	migrate_receipt_posting_method()
 
 
-def set_received_cheque_posting_default():
-	# An existing Single document loads a newly added Check field as 0 until it has a stored value.
-	doctype = "Cheque Settings"
-	fieldname = "post_received_cheques_on_submit"
-	values = frappe.db.get_singles_dict(doctype)
-	if values and fieldname not in values:
-		frappe.db.set_single_value(doctype, fieldname, 1, update_modified=False)
+def migrate_receipt_posting_method():
+	"""Give every company a received-cheque posting method, once, on upgrade.
+
+	The old global 'Post Journal Entry When a Received Cheque Is Submitted' check becomes
+	'Journal Entry on Submission' per company; unchecking it (settle on clearance) becomes
+	'Payment Entry on Clearance'. Rows that already carry a method are left untouched."""
+	from pdc_management.utils import POST_ON_CLEARANCE, POST_ON_SUBMIT
+
+	settings = frappe.get_single("Cheque Settings")
+	pending = [row for row in settings.company_accounts if not row.receipt_posting_method]
+	if not pending:
+		return
+	# The old flag may still sit in tabSingles after its field is gone; default to posting on submit.
+	old_flag = frappe.db.get_singles_dict("Cheque Settings").get("post_received_cheques_on_submit")
+	method = POST_ON_CLEARANCE if old_flag == "0" else POST_ON_SUBMIT
+	for row in pending:
+		row.receipt_posting_method = method
+	settings.flags.ignore_permissions = True
+	settings.save()
 
 
 def add_accounting_dimensions():
@@ -54,24 +51,26 @@ def add_accounting_dimensions():
 
 
 def before_uninstall():
-	for doctype, fields in CUSTOM_FIELDS.items():
-		for field in fields:
-			name = frappe.db.get_value("Custom Field", {"dt": doctype, "fieldname": field["fieldname"]})
-			if name:
-				frappe.delete_doc("Custom Field", name, ignore_permissions=True)
-	# Accounting dimension fields ERPNext added to the app's doctypes.
+	# The `cheque` link shipped on other apps' doctypes as a customization, plus the accounting
+	# dimension fields ERPNext added to the app's own Cheque doctype.
+	for doctype in CHEQUE_LINK_DOCTYPES:
+		name = frappe.db.get_value("Custom Field", {"dt": doctype, "fieldname": "cheque"})
+		if name:
+			frappe.delete_doc("Custom Field", name, ignore_permissions=True)
 	for name in frappe.get_all("Custom Field", filters={"dt": "Cheque"}, pluck="name"):
 		frappe.delete_doc("Custom Field", name, ignore_permissions=True)
 
 
 def setup_companies():
 	"""Add a settings row per existing company, reusing accounts that already exist by name."""
+	from pdc_management.utils import POST_ON_SUBMIT
+
 	settings = frappe.get_single("Cheque Settings")
 	listed = {row.company for row in settings.company_accounts}
 	for company in frappe.get_all("Company", pluck="name"):
 		if company in listed:
 			continue
-		row = {"company": company}
+		row = {"company": company, "receipt_posting_method": POST_ON_SUBMIT}
 		for fieldname, account_name in (
 			("cheques_in_hand_account", "Cheques in Hand"),
 			("cheques_issued_account", "Cheques Issued"),
