@@ -4,6 +4,7 @@
 const CHEQUE_STATUS_COLORS = {
 	Draft: "red",
 	"In Hand": "orange",
+	"On Hold": "yellow",
 	Issued: "orange",
 	Deposited: "blue",
 	Cleared: "green",
@@ -29,7 +30,7 @@ const BOUNCE_REASONS = [
 frappe.ui.form.on("Cheque", {
 	setup(frm) {
 		// Cheque entries are cancelled by the cheque itself, never from the linked-documents dialog.
-		frm.ignore_doctypes_on_cancel_all = ["Journal Entry"];
+		frm.ignore_doctypes_on_cancel_all = ["Journal Entry", "Payment Entry"];
 
 		frm.set_query("bank_account", () => bank_account_query(frm));
 		frm.set_query("reference_name", "references", () => ({
@@ -262,6 +263,14 @@ function set_totals(frm) {
 
 function show_overdue_banner(frm) {
 	const today = frappe.datetime.get_today();
+	if (frm.doc.docstatus === 1 && frm.doc.status === "On Hold") {
+		frm.dashboard.add_comment(
+			__("This cheque is on hold. Resume it before any other action."),
+			"yellow",
+			true
+		);
+		return;
+	}
 	if (frm.doc.docstatus === 1 && frm.doc.status === "In Hand" && frm.doc.cheque_date <= today) {
 		const days = frappe.datetime.get_day_diff(today, frm.doc.cheque_date);
 		frm.dashboard.add_comment(
@@ -279,8 +288,17 @@ function add_action_buttons(frm) {
 	const received = cheque_type === "Received";
 	const group = __("Actions");
 
+	// A held cheque is frozen: resume it before any other action.
+	if (received && status === "On Hold") {
+		frm.add_custom_button(__("Unhold"), () => unhold_dialog(frm), group);
+		frm.page.set_inner_btn_group_as_primary(group);
+		return;
+	}
+
 	if (received && status === "In Hand") {
 		frm.add_custom_button(__("Deposit"), () => deposit_dialog(frm), group);
+		frm.add_custom_button(__("Defer"), () => defer_dialog(frm), group);
+		frm.add_custom_button(__("Hold"), () => hold_dialog(frm), group);
 	}
 	if (
 		(received && ["In Hand", "Deposited"].includes(status)) ||
@@ -469,6 +487,74 @@ function return_dialog(frm) {
 	dialog.show();
 }
 
+function defer_dialog(frm) {
+	const dialog = new frappe.ui.Dialog({
+		title: __("Defer Cheque {0}", [frm.doc.cheque_no]),
+		fields: [
+			{
+				fieldname: "current_date",
+				fieldtype: "Date",
+				label: __("Current Maturity Date"),
+				read_only: 1,
+				default: frm.doc.cheque_date,
+			},
+			{
+				fieldname: "new_cheque_date",
+				fieldtype: "Date",
+				label: __("New Maturity Date"),
+				reqd: 1,
+				default: frm.doc.cheque_date,
+			},
+			{ fieldname: "remarks", fieldtype: "Small Text", label: __("Remarks") },
+		],
+		primary_action_label: __("Defer"),
+		primary_action(values) {
+			dialog.hide();
+			run_action(
+				frm,
+				"defer",
+				{ new_cheque_date: values.new_cheque_date, remarks: values.remarks },
+				__("Maturity date changed")
+			);
+		},
+	});
+	dialog.show();
+}
+
+function hold_dialog(frm) {
+	const dialog = new frappe.ui.Dialog({
+		title: __("Hold Cheque {0}", [frm.doc.cheque_no]),
+		fields: [
+			{
+				fieldtype: "HTML",
+				options: `<p class="text-muted">${__(
+					"While on hold, no other action can be taken on this cheque until it is resumed."
+				)}</p>`,
+			},
+			{ fieldname: "remarks", fieldtype: "Small Text", label: __("Reason / Remarks") },
+		],
+		primary_action_label: __("Put on Hold"),
+		primary_action(values) {
+			dialog.hide();
+			run_action(frm, "hold", values, __("Cheque put on hold"));
+		},
+	});
+	dialog.show();
+}
+
+function unhold_dialog(frm) {
+	const dialog = new frappe.ui.Dialog({
+		title: __("Resume Cheque {0}", [frm.doc.cheque_no]),
+		fields: [{ fieldname: "remarks", fieldtype: "Small Text", label: __("Remarks") }],
+		primary_action_label: __("Unhold"),
+		primary_action(values) {
+			dialog.hide();
+			run_action(frm, "unhold", values, __("Cheque resumed"));
+		},
+	});
+	dialog.show();
+}
+
 function make_replacement(frm) {
 	frappe.model.open_mapped_doc({
 		method: "pdc_management.pdc_management.doctype.cheque.cheque.make_replacement",
@@ -479,8 +565,9 @@ function make_replacement(frm) {
 function undo_last_step(frm) {
 	const last = frm.doc.events[frm.doc.events.length - 1];
 	const details = [__(last.event), frappe.datetime.str_to_user(last.event_date)];
-	const message = last.journal_entry
-		? __("Undo <b>{0}</b> on {1}? Its journal entry will be cancelled.", details)
-		: __("Undo <b>{0}</b> on {1}?", details);
+	const message =
+		last.journal_entry || last.payment_entry
+			? __("Undo <b>{0}</b> on {1}? Its accounting entry will be cancelled.", details)
+			: __("Undo <b>{0}</b> on {1}?", details);
 	frappe.confirm(message, () => run_action(frm, "undo_last_step", {}, __("Last step undone")));
 }

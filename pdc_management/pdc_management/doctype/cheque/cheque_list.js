@@ -13,6 +13,7 @@ frappe.listview_settings["Cheque"] = {
 		const colors = {
 			Draft: "red",
 			"In Hand": "orange",
+			"On Hold": "yellow",
 			Issued: "orange",
 			Deposited: "blue",
 			Cleared: "green",

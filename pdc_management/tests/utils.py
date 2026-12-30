@@ -215,7 +215,7 @@ def root(doctype: str) -> str:
 	return name
 
 
-def configure_settings(**values):
+def configure_settings(receipt_posting_method="Journal Entry on Submission", **values):
 	settings = frappe.get_single("Cheque Settings")
 	if not any(row.company == COMPANY and row.cheques_in_hand_account for row in settings.company_accounts):
 		settings.create_missing_accounts(COMPANY)
@@ -225,12 +225,14 @@ def configure_settings(**values):
 			"allow_on_account": 1,
 			"block_duplicate_cheque": 1,
 			"cheque_validity_months": 3,
-			"post_received_cheques_on_submit": 1,
 			"send_daily_digest": 1,
 			"digest_days_ahead": 7,
 			**values,
 		}
 	)
+	for row in settings.company_accounts:
+		if row.company == COMPANY:
+			row.receipt_posting_method = receipt_posting_method
 	settings.save()
 
 

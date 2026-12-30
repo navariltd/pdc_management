@@ -6,6 +6,11 @@ from frappe import _
 
 APP_ROLES = ("Accounts User", "Accounts Manager", "System Manager")
 
+# How a received cheque settles the party, chosen per company in Cheque Settings.
+POST_ON_SUBMIT = "Journal Entry on Submission"
+POST_ON_CLEARANCE = "Payment Entry on Clearance"
+RECEIPT_POSTING_METHODS = (POST_ON_SUBMIT, POST_ON_CLEARANCE)
+
 
 def has_app_permission() -> bool:
 	"""Show the app on the apps screen only to users who can read cheques."""
@@ -28,3 +33,9 @@ def get_company_accounts(company: str):
 		),
 		title=_("Cheque Accounts Missing"),
 	)
+
+
+def get_receipt_posting_method(company: str) -> str:
+	"""Whether a received cheque of this company posts a Journal Entry on submission or a
+	Payment Entry on clearance. Defaults to posting on submission (the original behaviour)."""
+	return get_company_accounts(company).receipt_posting_method or POST_ON_SUBMIT

@@ -53,7 +53,11 @@ class ChequeSettings(Document):
 		frappe.has_permission("Account", "create", throw=True)
 		row = next((row for row in self.company_accounts if row.company == company), None)
 		if not row:
-			row = self.append("company_accounts", {"company": company})
+			from pdc_management.utils import POST_ON_SUBMIT
+
+			row = self.append(
+				"company_accounts", {"company": company, "receipt_posting_method": POST_ON_SUBMIT}
+			)
 
 		created = []
 		for fieldname, account_name, parents, root_type in NEW_ACCOUNTS:

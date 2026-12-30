@@ -13,7 +13,7 @@ add_to_apps_screen = [
 		"name": "pdc_management",
 		"logo": "/assets/pdc_management/images/logo.svg",
 		"title": "Cheques",
-		"route": "/app/cheques",
+		"route": "/desk/cheques",
 		"has_permission": "pdc_management.utils.has_app_permission",
 	}
 ]
@@ -42,6 +42,10 @@ doc_events = {
 	},
 	"Journal Entry": {
 		"before_cancel": "pdc_management.overrides.journal_entry.prevent_direct_cancel",
+	},
+	"Payment Entry": {
+		"before_cancel": "pdc_management.overrides.payment_entry.prevent_direct_cancel",
+		"on_cancel": "pdc_management.overrides.payment_entry.keep_cheque_link_on_cancel",
 	},
 }
 
