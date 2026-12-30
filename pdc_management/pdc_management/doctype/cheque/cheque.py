@@ -34,8 +34,7 @@ INVOICE_OF_PARTY = {"Customer": "Sales Invoice", "Supplier": "Purchase Invoice"}
 PARTY_FIELD = {"Sales Invoice": "customer", "Purchase Invoice": "supplier"}
 PARTY_ACCOUNT_FIELD = {"Sales Invoice": "debit_to", "Purchase Invoice": "credit_to"}
 
-# Statuses a cheque can be in for each action, by cheque type. Hold and defer are for received
-# cheques waiting in hand; a held cheque allows no other action until it is resumed.
+# Statuses a cheque can be in for each action, by cheque type.
 ACTION_STATUSES = {
 	"deposit": {"Received": ("In Hand",)},
 	"clear": {"Received": ("In Hand", "Deposited"), "Issued": ("Issued",)},
@@ -71,7 +70,6 @@ class Cheque(Document):
 		self.journal_entry = None
 		self.payment_entry = None
 		if not self.post_on_clearance:
-			# Settle the party through Cheques in Hand (received) or Cheques Issued (issued).
 			self.journal_entry = accounting.post(
 				self,
 				self.posting_date,
@@ -593,7 +591,7 @@ class Cheque(Document):
 		)
 		self.cheque_date = new_date
 		self.is_post_dated = int(new_date > getdate(self.posting_date))
-		self.append_event("Deferred", new_date, remarks="\n".join(filter(None, (note, remarks))))
+		self.append_event("Deferred", new_date, remarks="\n".join(part for part in (note, remarks) if part))
 		self.save_after_action()
 
 	def hold_event_date(self):

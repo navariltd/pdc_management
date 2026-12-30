@@ -51,8 +51,6 @@ def add_accounting_dimensions():
 
 
 def before_uninstall():
-	# The `cheque` link shipped on other apps' doctypes as a customization, plus the accounting
-	# dimension fields ERPNext added to the app's own Cheque doctype.
 	for doctype in CHEQUE_LINK_DOCTYPES:
 		name = frappe.db.get_value("Custom Field", {"dt": doctype, "fieldname": "cheque"})
 		if name:
